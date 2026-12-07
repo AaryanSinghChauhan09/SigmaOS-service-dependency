@@ -1,240 +1,402 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-service-dependency: service dependency component model.
+//! SigmaOS-service-dependency: systemd unit dependency graph.
 //!
-//! Real implementation: dependencys, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Parses [Unit] dependency directives (Before=/After=/Wants=/
+//! Requires=/Conflicts=/PartOf=) from unit files and builds a directed
+//! dependency graph with cycle detection and topological ordering.
+//!
+//! Env: none.
 
-use std::collections::BTreeMap;
-use std::fmt;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Dependency {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+/// Dependency kinds from systemd.unit(5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DepKind {
+    /// This unit must start before the target.
+    Before,
+    /// This unit must start after the target.
+    After,
+    /// Wants dependency (weak).
+    Wants,
+    /// Requires dependency (strong).
+    Requires,
+    /// Conflicts (mutually exclusive).
+    Conflicts,
+    /// Bound to target lifecycle.
+    PartOf,
+    /// Upholds (newer systemd).
+    Upholds,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
-
-#[derive(Debug)]
-pub enum ServiceDependencyError {
-    EmptyDependencyName,
-    DuplicateDependency(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for ServiceDependencyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl DepKind {
+    /// Parse a directive name to a kind.
+    pub fn from_directive(name: &str) -> Option<Self> {
+        match name {
+            "Before" => Some(Self::Before),
+            "After" => Some(Self::After),
+            "Wants" => Some(Self::Wants),
+            "Requires" => Some(Self::Requires),
+            "Conflicts" => Some(Self::Conflicts),
+            "PartOf" => Some(Self::PartOf),
+            "Upholds" => Some(Self::Upholds),
+            _ => None,
+        }
+    }
+    /// Inverse ordering kind.
+    pub fn inverse(self) -> Self {
         match self {
-            Self::EmptyDependencyName => write!(f, "dependency name must not be empty"),
-            Self::DuplicateDependency(id) => write!(f, "duplicate dependency {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+            Self::Before => Self::After,
+            Self::After => Self::Before,
+            other => other,
         }
     }
 }
 
-impl std::error::Error for ServiceDependencyError {}
-
-pub struct ServiceDependency {
-    pub name: String,
-    dependencys: BTreeMap<String, Dependency>,
-    events: BTreeMap<String, Event>,
+/// Parsed [Unit] section deps of a unit file.
+#[derive(Debug, Clone, Default)]
+pub struct UnitDeps {
+    /// unit name (file stem, e.g. "foo.service").
+    pub unit: String,
+    /// Directives collected: kind → targets.
+    pub deps: BTreeMap<DepKind, BTreeSet<String>>,
 }
 
-impl ServiceDependency {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            dependencys: BTreeMap::new(),
-            events: BTreeMap::new(),
-        }
+impl UnitDeps {
+    /// All dep targets regardless of kind.
+    pub fn all_targets(&self) -> BTreeSet<String> {
+        self.deps.values().flatten().cloned().collect()
     }
-
-    pub fn add_dependency(&mut self, item: Dependency) -> Result<(), ServiceDependencyError> {
-        if item.name.trim().is_empty() {
-            return Err(ServiceDependencyError::EmptyDependencyName);
-        }
-        let id = item.id.clone();
-        if self.dependencys.contains_key(&id) {
-            return Err(ServiceDependencyError::DuplicateDependency(id.clone()));
-        }
-        self.dependencys.insert(id, item);
-        Ok(())
-    }
-
-    pub fn dependency_count(&self) -> usize {
-        self.dependencys.len()
-    }
-
-    pub fn get_dependency(&self, id: &str) -> Option<&Dependency> {
-        self.dependencys.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), ServiceDependencyError> {
-        if event.subject.trim().is_empty() {
-            return Err(ServiceDependencyError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn dependencys(&self) -> impl Iterator<Item = &Dependency> {
-        self.dependencys.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.dependencys.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, ServiceDependencyError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(ServiceDependencyError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || ServiceDependencyError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_dependency(Dependency {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
+    /// Ordering edges (Before/After) only.
+    pub fn ordering_edges(&self) -> Vec<(DepKind, String)> {
+        let mut v = Vec::new();
+        for kind in [DepKind::Before, DepKind::After] {
+            if let Some(set) = self.deps.get(&kind) {
+                for t in set {
+                    v.push((kind, t.clone()));
                 }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
             }
         }
-        Ok(store)
+        v
     }
+}
+
+/// Parse a unit file's [Unit] dependency directives.
+pub fn parse_unit_deps(unit_name: &str, text: &str) -> UnitDeps {
+    let mut ud = UnitDeps {
+        unit: unit_name.to_string(),
+        deps: BTreeMap::new(),
+    };
+    let mut in_unit = false;
+    let mut pending_key: Option<(DepKind, String)> = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            in_unit = line == "[Unit]";
+            continue;
+        }
+        if !in_unit || line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        // Handle continuation of previous key.
+        if let Some((kind, ref mut acc)) = pending_key {
+            let cont = line.trim_end_matches('\\').trim();
+            if !cont.is_empty() {
+                acc.push(' ');
+                acc.push_str(cont);
+            }
+            if !line.ends_with('\\') {
+                for t in acc.split_whitespace() {
+                    ud.deps.entry(kind).or_default().insert(t.to_string());
+                }
+                pending_key = None;
+            }
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let Some(kind) = DepKind::from_directive(key) else {
+            continue;
+        };
+        let val = val.trim();
+        if val.ends_with('\\') {
+            pending_key = Some((kind, val.trim_end_matches('\\').trim().to_string()));
+        } else {
+            for t in val.split_whitespace() {
+                ud.deps.entry(kind).or_default().insert(t.to_string());
+            }
+        }
+    }
+    // Flush pending.
+    if let Some((kind, acc)) = pending_key {
+        for t in acc.split_whitespace() {
+            ud.deps.entry(kind).or_default().insert(t.to_string());
+        }
+    }
+    ud
+}
+
+/// Dependency graph over unit names.
+#[derive(Debug, Default)]
+pub struct DepGraph {
+    /// unit → deps it depends on (all kinds).
+    pub edges: BTreeMap<String, BTreeSet<String>>,
+    /// unit → units that depend on it (reverse).
+    pub reverse: BTreeMap<String, BTreeSet<String>>,
+    /// unit → kinds of its outgoing edges.
+    pub kinds: BTreeMap<(String, String), BTreeSet<DepKind>>,
+}
+
+impl DepGraph {
+    /// Insert a unit's parsed deps.
+    pub fn add_unit(&mut self, ud: &UnitDeps) {
+        for (kind, targets) in &ud.deps {
+            for t in targets {
+                self.edges
+                    .entry(ud.unit.clone())
+                    .or_default()
+                    .insert(t.clone());
+                self.reverse
+                    .entry(t.clone())
+                    .or_default()
+                    .insert(ud.unit.clone());
+                self.kinds
+                    .entry((ud.unit.clone(), t.clone()))
+                    .or_default()
+                    .insert(*kind);
+            }
+        }
+        self.edges.entry(ud.unit.clone()).or_default();
+    }
+
+    /// Direct dependencies of a unit.
+    pub fn deps_of(&self, unit: &str) -> BTreeSet<String> {
+        self.edges.get(unit).cloned().unwrap_or_default()
+    }
+
+    /// Reverse dependencies (who depends on this unit).
+    pub fn required_by(&self, unit: &str) -> BTreeSet<String> {
+        self.reverse.get(unit).cloned().unwrap_or_default()
+    }
+
+    /// Kinds on edge a→b.
+    pub fn edge_kinds(&self, a: &str, b: &str) -> BTreeSet<DepKind> {
+        self.kinds
+            .get(&(a.to_string(), b.to_string()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Detect cycles via DFS; returns first cycle found.
+    pub fn find_cycle(&self) -> Option<Vec<String>> {
+        #[derive(PartialEq)]
+        enum Mark {
+            Temp,
+            Perm,
+        }
+        let mut state: BTreeMap<String, Mark> = BTreeMap::new();
+        let mut stack: Vec<String> = Vec::new();
+        fn dfs(
+            g: &DepGraph,
+            node: &str,
+            state: &mut BTreeMap<String, Mark>,
+            stack: &mut Vec<String>,
+        ) -> Option<Vec<String>> {
+            state.insert(node.to_string(), Mark::Temp);
+            stack.push(node.to_string());
+            for next in g.deps_of(node) {
+                match state.get(&next) {
+                    Some(Mark::Temp) => {
+                        let pos = stack.iter().position(|n| n == &next).unwrap_or(0);
+                        let mut cyc = stack[pos..].to_vec();
+                        cyc.push(next);
+                        return Some(cyc);
+                    }
+                    Some(Mark::Perm) => continue,
+                    None => {
+                        if let Some(c) = dfs(g, &next, state, stack) {
+                            return Some(c);
+                        }
+                    }
+                }
+            }
+            stack.pop();
+            state.insert(node.to_string(), Mark::Perm);
+            None
+        }
+        for unit in self.edges.keys() {
+            if !state.contains_key(unit) {
+                if let Some(c) = dfs(self, unit, &mut state, &mut stack) {
+                    return Some(c);
+                }
+            }
+        }
+        None
+    }
+
+    /// Topological order (Kahn): dependencies before dependents.
+    /// Returns Err(cycle) if cyclic.
+    pub fn topo_order(&self) -> Result<Vec<String>, Vec<String>> {
+        // edges: unit → its deps. For ordering we need dep → dependents.
+        let mut indeg: BTreeMap<String, usize> = BTreeMap::new();
+        let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for u in self.edges.keys() {
+            indeg.entry(u.clone()).or_insert(0);
+        }
+        for targets in self.edges.values() {
+            for t in targets {
+                indeg.entry(t.clone()).or_insert(0);
+            }
+        }
+        for (from, targets) in &self.edges {
+            for t in targets {
+                // dep t must come before dependent `from`.
+                adj.entry(t.clone()).or_default().push(from.clone());
+                *indeg.get_mut(from).unwrap() += 1;
+            }
+        }
+        let mut ready: BTreeSet<String> = indeg
+            .iter()
+            .filter(|(_, &d)| d == 0)
+            .map(|(u, _)| u.clone())
+            .collect();
+        let mut order = Vec::new();
+        while let Some(u) = ready.iter().next().cloned() {
+            ready.remove(&u);
+            order.push(u.clone());
+            if let Some(dependents) = adj.get(&u) {
+                for d in dependents {
+                    let deg = indeg.get_mut(d).unwrap();
+                    *deg -= 1;
+                    if *deg == 0 {
+                        ready.insert(d.clone());
+                    }
+                }
+            }
+        }
+        if order.len() == indeg.len() {
+            Ok(order)
+        } else {
+            Err(self.find_cycle().unwrap_or_default())
+        }
+    }
+}
+
+/// Scan a directory of unit files (*.service/*.timer/etc.) building a graph.
+pub fn scan_unit_dir(dir: &Path) -> std::io::Result<DepGraph> {
+    let mut g = DepGraph::default();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path: PathBuf = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !(name.ends_with(".service")
+            || name.ends_with(".timer")
+            || name.ends_with(".socket")
+            || name.ends_with(".target")
+            || name.ends_with(".mount")
+            || name.ends_with(".automount")
+            || name.ends_with(".path")
+            || name.ends_with(".slice")
+            || name.ends_with(".scope"))
+        {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(&path) {
+            let ud = parse_unit_deps(name, &text);
+            g.add_unit(&ud);
+        }
+    }
+    Ok(g)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_dependency(id: &str, name: &str) -> Dependency {
-        Dependency {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    const UNIT_A: &str =
+        "[Unit]\nDescription=A\nAfter=network.target\nRequires=dbus.service\nWants=foo.service\n";
+    const UNIT_B: &str = "[Unit]\nBefore=a.service\nAfter=zzz.target\n";
+
+    #[test]
+    fn parse_basic_deps() {
+        let ud = parse_unit_deps("a.service", UNIT_A);
+        assert_eq!(
+            ud.deps[&DepKind::After],
+            ["network.target".to_string()].into()
+        );
+        assert!(ud.deps[&DepKind::Requires].contains("dbus.service"));
+        assert!(ud.deps[&DepKind::Wants].contains("foo.service"));
     }
 
     #[test]
-    fn test_create() {
-        let m = ServiceDependency::new("ServiceDependency");
-        assert_eq!(m.name, "ServiceDependency");
-        assert_eq!(m.dependency_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn parse_continuation() {
+        let text = "[Unit]\nAfter=a.service \\\n    b.service \\\n    c.service\n";
+        let ud = parse_unit_deps("x.service", text);
+        let after = &ud.deps[&DepKind::After];
+        assert!(after.contains("a.service"));
+        assert!(after.contains("b.service"));
+        assert!(after.contains("c.service"));
     }
 
     #[test]
-    fn test_add_dependency() {
-        let mut m = ServiceDependency::new("ServiceDependency");
-        m.add_dependency(sample_dependency("a1", "Alpha")).unwrap();
-        assert_eq!(m.dependency_count(), 1);
-        assert!(m.get_dependency("a1").is_some());
+    fn ignores_non_unit_section() {
+        let text = "[Service]\nAfter=should-not-parse.service\n[Unit]\nAfter=real.service\n";
+        let ud = parse_unit_deps("x.service", text);
+        assert!(ud.deps[&DepKind::After].contains("real.service"));
+        assert!(!ud.deps[&DepKind::After].contains("should-not-parse.service"));
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = ServiceDependency::new("ServiceDependency");
-        assert!(m.add_dependency(sample_dependency("x", "   ")).is_err());
+    fn graph_reverse_deps() {
+        let mut g = DepGraph::default();
+        g.add_unit(&parse_unit_deps("a.service", UNIT_A));
+        g.add_unit(&parse_unit_deps("b.service", UNIT_B));
+        assert!(g.deps_of("a.service").contains("dbus.service"));
+        assert!(g.required_by("dbus.service").contains("a.service"));
+        assert!(g
+            .edge_kinds("a.service", "dbus.service")
+            .contains(&DepKind::Requires));
     }
 
     #[test]
-    fn test_duplicate_rejected() {
-        let mut m = ServiceDependency::new("ServiceDependency");
-        m.add_dependency(sample_dependency("x", "One")).unwrap();
-        assert!(m.add_dependency(sample_dependency("x", "Two")).is_err());
+    fn topo_orders_deps_first() {
+        let mut g = DepGraph::default();
+        g.add_unit(&parse_unit_deps(
+            "app.service",
+            "[Unit]\nAfter=dbus.service network.target\n",
+        ));
+        g.add_unit(&parse_unit_deps("dbus.service", "[Unit]\n"));
+        g.add_unit(&parse_unit_deps("network.target", "[Unit]\n"));
+        let order = g.topo_order().unwrap();
+        let pos = |u: &str| order.iter().position(|x| x == u).unwrap();
+        assert!(pos("dbus.service") < pos("app.service"));
+        assert!(pos("network.target") < pos("app.service"));
     }
 
     #[test]
-    fn test_event_validation() {
-        let mut m = ServiceDependency::new("ServiceDependency");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn detects_cycle() {
+        let mut g = DepGraph::default();
+        g.add_unit(&parse_unit_deps("a.service", "[Unit]\nAfter=b.service\n"));
+        g.add_unit(&parse_unit_deps("b.service", "[Unit]\nAfter=a.service\n"));
+        let cyc = g.find_cycle().expect("cycle expected");
+        assert!(cyc.len() >= 2);
+        assert!(g.topo_order().is_err());
+    }
+
+    #[test]
+    fn scan_dir_real() {
+        let dir = std::env::temp_dir().join(format!("dep-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("x.service"), UNIT_A).unwrap();
+        fs::write(dir.join("y.service"), UNIT_B).unwrap();
+        fs::write(dir.join("ignore.txt"), "not a unit").unwrap();
+        let g = scan_unit_dir(&dir).unwrap();
+        assert_eq!(g.edges.len(), 2);
+        fs::remove_dir_all(&dir).ok();
     }
 }
