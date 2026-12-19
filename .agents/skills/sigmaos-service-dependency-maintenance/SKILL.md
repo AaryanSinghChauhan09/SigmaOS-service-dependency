@@ -1,6 +1,6 @@
 ---
 name: sigmaos-service-dependency-maintenance
-description: Maintain SigmaOS-service-dependency (system): service dependency
+description: "Maintain SigmaOS-service-dependency (system): service dependency"
 ---
 
 # SigmaOS-service-dependency Maintenance & Parity Skill
