@@ -7,7 +7,7 @@ description = "service dependency"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-service-dependency"]
 depends_on = []
 
 [maturity]
