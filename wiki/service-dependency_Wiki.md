@@ -4,7 +4,7 @@ service dependency
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-service-dependency`
 - **Maturity:** Implemented
 - **Language:** rust
 
